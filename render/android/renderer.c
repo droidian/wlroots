@@ -1,10 +1,13 @@
-#define _POSIX_C_SOURCE 199309L
+#define _GNU_SOURCE
 #include <assert.h>
+#include <fcntl.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include "render/android.h"
 #include "render/egl.h"
 #include "render/gles2.h"
 #include "types/wlr_matrix.h"
+#include <wlr/util/log.h>
 #include "wlr/types/wlr_android_wlegl.h"
 #include "backend/hwcomposer.h"
 #include <drm_fourcc.h>
@@ -205,6 +208,11 @@ static void android_destroy(struct wlr_renderer *wlr_renderer) {
 	}
 
 	renderer->wlr_gles_renderer->impl->destroy(renderer->wlr_gles_renderer);
+
+	wlr_drm_format_set_finish(&renderer->dmabuf_formats);
+	if (renderer->drm_fd >= 0) {
+		close(renderer->drm_fd);
+	}
 }
 
 static bool android_bind_buffer_for_output(struct wlr_renderer *wlr_renderer,
@@ -289,9 +297,99 @@ static const uint32_t *android_get_shm_texture_formats(
 	return renderer->wlr_gles_renderer->impl->get_shm_texture_formats(renderer->wlr_gles_renderer, len);
 }
 
+/* The GPU is KGSL, which has no DRM node.  The linux-dmabuf feedback code
+ * nevertheless needs a DRM device: it is advertised as the feedback
+ * main_device and used to sanity-check client dma-bufs.  Use the downstream
+ * SDE KMS node; WLR_ANDROID_DRM_NODE overrides the path. */
+static int android_get_or_open_drm_fd(struct wlr_android_renderer *renderer) {
+	if (renderer->drm_fd >= 0) {
+		return renderer->drm_fd;
+	}
+	if (renderer->drm_fd_tried) {
+		return -1;
+	}
+	renderer->drm_fd_tried = true;
+
+	const char *env_node = getenv("WLR_ANDROID_DRM_NODE");
+	const char *nodes[] = {
+		(env_node != NULL && *env_node != '\0') ? env_node : "/dev/dri/card0",
+		"/dev/dri/renderD128",
+	};
+
+	for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++) {
+		int flags = (i == 0 ? O_RDWR : O_RDONLY) | O_CLOEXEC;
+		int fd = open(nodes[i], flags);
+		if (fd >= 0) {
+			renderer->drm_fd = fd;
+			wlr_log(WLR_INFO,
+				"android renderer: using '%s' as DRM device for linux-dmabuf feedback",
+				nodes[i]);
+			return fd;
+		}
+		wlr_log_errno(WLR_DEBUG,
+			"android renderer: cannot open DRM node '%s'", nodes[i]);
+	}
+
+	wlr_log(WLR_ERROR,
+		"android renderer: no DRM node available for linux-dmabuf feedback");
+	return -1;
+}
+
+/* Only expose linear/implicit layouts: the display path is Android
+ * HWC/gralloc, which has no DRM format modifier concept, and the SDE plane
+ * format table does not support e.g. ARGB8888 + UBWC.  Set
+ * WLR_ANDROID_DMABUF_LINEAR=1 to advertise an explicit LINEAR modifier
+ * instead of the implicit one (for vendor EGLS with modifier support). */
+static void android_init_dmabuf_formats(struct wlr_android_renderer *renderer) {
+	const struct wlr_drm_format_set *egl_formats =
+		renderer->wlr_gles_renderer->impl->
+			get_dmabuf_texture_formats(renderer->wlr_gles_renderer);
+
+	bool explicit_linear = getenv("WLR_ANDROID_DMABUF_LINEAR") != NULL;
+	uint64_t modifier = explicit_linear ? DRM_FORMAT_MOD_LINEAR :
+		DRM_FORMAT_MOD_INVALID;
+
+	if (egl_formats != NULL && egl_formats->len > 0) {
+		for (size_t i = 0; i < egl_formats->len; i++) {
+			const struct wlr_drm_format *fmt = &egl_formats->formats[i];
+			wlr_drm_format_set_add(&renderer->dmabuf_formats, fmt->format,
+				modifier);
+		}
+	} else if (renderer->egl->android_native_buffer_bridge) {
+		/* The vendor EGL cannot import dma-bufs directly, but the
+		 * EGL_ANDROID_image_native_buffer bridge in wlr_egl can. Advertise
+		 * the 32-bit formats which that bridge supports (linear only). */
+		static const uint32_t bridge_formats[] = {
+			DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888,
+			DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888,
+		};
+		for (size_t i = 0; i < sizeof(bridge_formats) / sizeof(bridge_formats[0]); i++) {
+			wlr_drm_format_set_add(&renderer->dmabuf_formats,
+				bridge_formats[i], modifier);
+		}
+		wlr_log(WLR_INFO, "android renderer: using EGL_ANDROID_image_native_buffer "
+			"bridge for %zu dma-buf formats", renderer->dmabuf_formats.len);
+	} else {
+		wlr_log(WLR_DEBUG,
+			"android renderer: EGL reports no importable dma-buf formats, "
+			"linux-dmabuf stays disabled");
+		return;
+	}
+
+	wlr_log(WLR_INFO, "android renderer: exposing %zu dma-buf format(s) with %s modifier",
+		renderer->dmabuf_formats.len,
+		explicit_linear ? "explicit linear" : "implicit");
+}
+
 static const struct wlr_drm_format_set *android_get_dmabuf_texture_formats(
 	struct wlr_renderer *wlr_renderer) {
-	return NULL;
+	struct wlr_android_renderer *renderer = android_get_renderer(wlr_renderer);
+
+	if (renderer->dmabuf_formats.len == 0) {
+		return NULL;
+	}
+
+	return &renderer->dmabuf_formats;
 }
 
 static const struct wlr_drm_format_set *android_get_render_formats(struct wlr_renderer *wlr_renderer) {
@@ -317,11 +415,18 @@ static bool android_read_pixels(struct wlr_renderer *wlr_renderer,
 }
 
 static int android_get_drm_fd(struct wlr_renderer *wlr_renderer) {
-	return -1;
+	struct wlr_android_renderer *renderer = android_get_renderer(wlr_renderer);
+
+	return android_get_or_open_drm_fd(renderer);
 }
 
 static uint32_t android_get_render_buffer_caps(struct wlr_renderer *wlr_renderer) {
-	return WLR_BUFFER_CAP_SHM | WLR_BUFFER_CAP_DATA_PTR;
+	struct wlr_android_renderer *renderer = android_get_renderer(wlr_renderer);
+	uint32_t caps = WLR_BUFFER_CAP_SHM | WLR_BUFFER_CAP_DATA_PTR;
+	if (renderer->dmabuf_formats.len > 0) {
+		caps |= WLR_BUFFER_CAP_DMABUF;
+	}
+	return caps;
 }
 
 static struct wlr_texture *android_texture_from_buffer(struct wlr_renderer *wlr_renderer,
@@ -437,17 +542,16 @@ struct wlr_renderer *wlr_android_renderer_create(void) {
 	wl_list_init(&renderer->buffers);
 	wlr_renderer_init(&renderer->wlr_renderer, &renderer_impl);
 	renderer->egl = egl;
+	renderer->drm_fd = -1;
 	wlr_drm_format_set_add(&renderer->shm_formats, DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR);
 	wlr_drm_format_set_add(&renderer->shm_formats, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR);
+	android_init_dmabuf_formats(renderer);
 
 	return &renderer->wlr_renderer;
 }
 
 bool wlr_android_renderer_init_wl_display(struct wlr_renderer *wlr_renderer,
 		struct wl_display *wl_display) {
-	struct wlr_android_renderer *renderer = android_get_renderer(wlr_renderer);
-
 	wlr_android_wlegl_create(wl_display, wlr_renderer);
-
 	return true;
 }

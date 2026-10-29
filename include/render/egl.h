@@ -2,6 +2,7 @@
 #define RENDER_EGL_H
 
 #include <wlr/render/egl.h>
+#include <wayland-util.h>
 
 struct wlr_egl {
 	EGLDisplay display;
@@ -58,6 +59,12 @@ struct wlr_egl {
 	bool has_modifiers;
 	struct wlr_drm_format_set dmabuf_texture_formats;
 	struct wlr_drm_format_set dmabuf_render_formats;
+
+	/* EGL_ANDROID_image_native_buffer fallback for dma-buf import (used by the
+	 * Android/hybris renderer where EGL_EXT_image_dma_buf_import is missing). */
+	bool android_native_buffer_bridge;
+	bool android_gralloc_initialized;
+	struct wl_list android_images; // struct wlr_egl_android_image.link
 };
 
 struct wlr_egl_context {

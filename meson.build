@@ -114,6 +114,10 @@ internal_features = {
 	'xcb-errors': false,
 	'egl': false,
 }
+
+if get_option('droidian-extensions')
+	features += { 'droidian-extensions': true }
+endif
 internal_config = configuration_data()
 
 wayland_project_options = ['tests=false', 'documentation=false']
@@ -218,9 +222,6 @@ if get_option('examples')
 	subdir('tinywl')
 endif
 
-if get_option('droidian-extensions')
-	features += { 'droidian-extensions': true }
-endif
 
 pkgconfig = import('pkgconfig')
 pkgconfig.generate(

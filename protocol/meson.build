@@ -66,6 +66,7 @@ protocols = {
 
 	# Droidian specific protocols
 	'wayland-android' : 'wayland-android.xml',
+	'droidian-dmabuf-sync-v1' : 'zphoc-dmabuf-sync-v1.xml',
 }
 
 protocols_code = {}

@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="zphoc_dmabuf_sync_v1">
+  <copyright>
+    Copyright © 2026 Droidian contributors
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice (including the next
+    paragraph) shall be included in all copies or substantial portions of the
+    Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+  </copyright>
+
+  <interface name="zphoc_dmabuf_sync_v1" version="1">
+    <description summary="per-surface dma-buf acquire fence">
+      A minimal, vendor-specific replacement for wp_linux_drm_syncobj_v1 for
+      stacks that can export a sync_file from their GPU submission but cannot
+      use DRM syncobj timelines (for example Qualcomm KGSL on Android kernels).
+
+      The fence fd becomes readable (poll(POLLIN)) when the GPU has finished
+      writing the next buffer committed to the surface.  Compositors may use
+      poll() or sync_wait() and must close the fd.
+    </description>
+
+    <request name="set_acquire_fence">
+      <description summary="set acquire fence for the next surface commit">
+        The fd applies to the next wl_surface.commit of the given surface and
+        is consumed by the compositor.  Sending another fence before a commit
+        replaces (and closes) the previous one.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="fd" type="fd" summary="sync_file or other pollable fence fd"/>
+    </request>
+
+    <request name="destroy" type="destructor"/>
+  </interface>
+</protocol>

@@ -17,6 +17,7 @@
 #include <wlr/render/drm_format_set.h>
 
 struct wlr_surface;
+struct wlr_dmabuf_sync_v1;
 
 struct wlr_dmabuf_v1_buffer {
 	struct wlr_buffer base;
@@ -64,6 +65,9 @@ struct wlr_linux_dmabuf_v1 {
 	int main_device_fd; // to sanity check FDs sent by clients, -1 if unavailable
 
 	struct wl_listener display_destroy;
+
+	/* Droidian extension: per-surface acquire fences */
+	struct wlr_dmabuf_sync_v1 *dmabuf_sync;
 };
 
 /**

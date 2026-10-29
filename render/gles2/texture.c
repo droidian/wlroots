@@ -3,7 +3,13 @@
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <limits.h>
+#include <sys/ioctl.h>
+#include <linux/dma-buf.h>
 #include <wayland-server-protocol.h>
 #include <wayland-util.h>
 #include <wlr/render/egl.h>
@@ -250,6 +256,81 @@ static struct wlr_texture *gles2_texture_from_pixels(
 	return &texture->wlr_texture;
 }
 
+static struct wlr_texture *gles2_texture_from_dmabuf_mmap(
+		struct wlr_gles2_renderer *renderer,
+		struct wlr_dmabuf_attributes *attribs) {
+	if (attribs->n_planes != 1 ||
+			(attribs->modifier != DRM_FORMAT_MOD_INVALID &&
+			 attribs->modifier != DRM_FORMAT_MOD_LINEAR)) {
+		return NULL;
+	}
+
+	if (attribs->width <= 0 || attribs->height <= 0 ||
+			attribs->width > 16384 || attribs->height > 16384 ||
+			attribs->stride[0] <= 0 ||
+			(uint64_t)attribs->stride[0] > SIZE_MAX / (uint64_t)attribs->height) {
+		wlr_log(WLR_ERROR, "refusing invalid DMA-BUF geometry (%dx%d stride=%d)",
+			attribs->width, attribs->height, attribs->stride[0]);
+		return NULL;
+	}
+
+	uint64_t size64 = (uint64_t)attribs->offset[0] +
+		(uint64_t)attribs->stride[0] * (uint64_t)attribs->height;
+	if (size64 > 512ULL * 1024 * 1024 || size64 > SIZE_MAX) {
+		wlr_log(WLR_ERROR, "refusing oversized DMA-BUF CPU copy (%" PRIu64 " bytes)",
+			size64);
+		return NULL;
+	}
+	size_t size = (size_t)size64;
+
+	/* A regular file (memfd/truncated file) can SIGBUS on mmap when the client
+	 * races ftruncate() against the copy.  Only genuine dma-buf-like objects
+	 * are allowed here. */
+	struct stat st;
+	if (fstat(attribs->fd[0], &st) != 0) {
+		wlr_log_errno(WLR_ERROR, "fstat of DMA-BUF failed");
+		return NULL;
+	}
+	if (S_ISREG(st.st_mode)) {
+		wlr_log(WLR_ERROR, "refusing regular file in DMA-BUF CPU fallback");
+		return NULL;
+	}
+	if (st.st_size > 0 && (uint64_t)st.st_size < size64) {
+		wlr_log(WLR_ERROR, "refusing truncated DMA-BUF (%" PRIu64 " < %" PRIu64 ")",
+			(uint64_t)st.st_size, size64);
+		return NULL;
+	}
+
+	void *data = mmap(NULL, size, PROT_READ, MAP_SHARED, attribs->fd[0], 0);
+	if (data == MAP_FAILED) {
+		wlr_log_errno(WLR_ERROR, "mmap of DMA-BUF failed");
+		return NULL;
+	}
+
+	struct dma_buf_sync sync = {
+		.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
+	};
+	if (ioctl(attribs->fd[0], DMA_BUF_IOCTL_SYNC, &sync) != 0) {
+		static bool warned;
+		if (!warned) {
+			wlr_log(WLR_INFO, "DMA_BUF_IOCTL_SYNC not supported; "
+				"CPU copy may be racy");
+			warned = true;
+		}
+	}
+
+	const char *pixels = (const char *)data + attribs->offset[0];
+	struct wlr_texture *texture = gles2_texture_from_pixels(
+		&renderer->wlr_renderer, attribs->format, attribs->stride[0],
+		attribs->width, attribs->height, pixels);
+
+	sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+	ioctl(attribs->fd[0], DMA_BUF_IOCTL_SYNC, &sync);
+
+	munmap(data, size);
+	return texture;
+}
+
 static struct wlr_texture *gles2_texture_from_dmabuf(
 		struct wlr_renderer *wlr_renderer,
 		struct wlr_dmabuf_attributes *attribs) {
@@ -259,12 +340,42 @@ static struct wlr_texture *gles2_texture_from_dmabuf(
 		return NULL;
 	}
 
+	struct wlr_egl_context prev_ctx;
+	wlr_egl_save_context(&prev_ctx);
+	wlr_egl_make_current(renderer->egl);
+
+	if (renderer->egl->android_native_buffer_bridge &&
+			getenv("WLR_ANDROID_CPU_DMABUF") != NULL) {
+		/* Escape hatch for debugging / broken vendor EGL builds. */
+		wlr_egl_restore_context(&prev_ctx);
+		return gles2_texture_from_dmabuf_mmap(renderer, attribs);
+	}
+
+	bool external_only;
+	EGLImageKHR image =
+		wlr_egl_create_image_from_dmabuf(renderer->egl, attribs, &external_only);
+	if (image == EGL_NO_IMAGE_KHR) {
+		wlr_egl_restore_context(&prev_ctx);
+		if (renderer->egl->android_native_buffer_bridge) {
+			/* The Android/hybris vendor EGL can only import native buffers
+			 * that were allocated by the same process (or gralloc). For
+			 * client dma-bufs fall back to a CPU copy to a plain texture. */
+			wlr_log(WLR_INFO, "Falling back to CPU copy for DMA-BUF buffer");
+			return gles2_texture_from_dmabuf_mmap(renderer, attribs);
+		}
+		wlr_log(WLR_ERROR, "Failed to create EGL image from DMA-BUF");
+		return NULL;
+	}
+
 	struct wlr_gles2_texture *texture =
 		gles2_texture_create(renderer, attribs->width, attribs->height);
 	if (texture == NULL) {
+		wlr_egl_destroy_image(renderer->egl, image);
+		wlr_egl_restore_context(&prev_ctx);
 		return NULL;
 	}
 	texture->drm_format = DRM_FORMAT_INVALID; // texture can't be written anyways
+	texture->image = image;
 
 	const struct wlr_pixel_format_info *drm_fmt =
 		drm_get_pixel_format_info(attribs->format);
@@ -273,21 +384,6 @@ static struct wlr_texture *gles2_texture_from_dmabuf(
 	} else {
 		// We don't know, assume the texture has an alpha channel
 		texture->has_alpha = true;
-	}
-
-	struct wlr_egl_context prev_ctx;
-	wlr_egl_save_context(&prev_ctx);
-	wlr_egl_make_current(renderer->egl);
-
-	bool external_only;
-	texture->image =
-		wlr_egl_create_image_from_dmabuf(renderer->egl, attribs, &external_only);
-	if (texture->image == EGL_NO_IMAGE_KHR) {
-		wlr_log(WLR_ERROR, "Failed to create EGL image from DMA-BUF");
-		wlr_egl_restore_context(&prev_ctx);
-		wl_list_remove(&texture->link);
-		free(texture);
-		return NULL;
 	}
 
 	texture->target = external_only ? GL_TEXTURE_EXTERNAL_OES : GL_TEXTURE_2D;
@@ -299,9 +395,26 @@ static struct wlr_texture *gles2_texture_from_dmabuf(
 	glTexParameteri(texture->target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	glTexParameteri(texture->target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	renderer->procs.glEGLImageTargetTexture2DOES(texture->target, texture->image);
+	GLenum bind_error = glGetError();
 	glBindTexture(texture->target, 0);
 
 	pop_gles2_debug(renderer);
+
+	if (bind_error != GL_NO_ERROR) {
+		/* The EGLImage was created but cannot be bound as a texture (seen
+		 * with the vendor Adreno EGL for some foreign dma-bufs). */
+		wlr_log(WLR_ERROR, "glEGLImageTargetTexture2DOES failed (0x%x), "
+			"falling back to CPU copy", bind_error);
+		glDeleteTextures(1, &texture->tex);
+		wlr_egl_destroy_image(renderer->egl, image);
+		wl_list_remove(&texture->link);
+		free(texture);
+		wlr_egl_restore_context(&prev_ctx);
+		if (renderer->egl->android_native_buffer_bridge) {
+			return gles2_texture_from_dmabuf_mmap(renderer, attribs);
+		}
+		return NULL;
+	}
 
 	wlr_egl_restore_context(&prev_ctx);
 
@@ -342,6 +455,12 @@ static struct wlr_texture *gles2_texture_from_dmabuf_buffer(
 	}
 
 	struct wlr_gles2_texture *texture = gles2_get_texture(wlr_texture);
+	if (texture->image == EGL_NO_IMAGE_KHR) {
+		/* CPU-copied textures can't be invalidated, so don't cache them on
+		 * the buffer (they are cheap to recreate and get destroyed by the
+		 * caller as usual). */
+		return &texture->wlr_texture;
+	}
 	texture->buffer = wlr_buffer_lock(buffer);
 	wlr_addon_init(&texture->buffer_addon, &buffer->addons,
 		renderer, &texture_addon_impl);

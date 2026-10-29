@@ -4,9 +4,11 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <wlr/backend.h>
 #include <wlr/interfaces/wlr_buffer.h>
+#include <wlr/render/android.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_linux_dmabuf_v1.h>
@@ -14,10 +16,11 @@
 #include <wlr/util/log.h>
 #include <xf86drm.h>
 #include "linux-dmabuf-unstable-v1-protocol.h"
+#include "types/wlr_dmabuf_sync_v1.h"
 #include "render/drm_format_set.h"
 #include "util/shm.h"
 
-#define LINUX_DMABUF_VERSION 4
+#define LINUX_DMABUF_VERSION 5
 
 struct wlr_linux_buffer_params_v1 {
 	struct wl_resource *resource;
@@ -200,6 +203,37 @@ static void buffer_handle_resource_destroy(struct wl_resource *buffer_resource) 
 	wlr_buffer_drop(&buffer->base);
 }
 
+/* Validate that the client-provided fds really are dma-buf-like objects.
+ *
+ * The Android renderer has no DRM device to call drmPrimeFDToHandle() on, so
+ * without this check a client can pass a memfd/regular file and later trigger
+ * SIGBUS in the CPU fallback (or feed a non-dma-buf to vendor EGL).  Regular
+ * files are rejected outright; for non-regular objects, a non-zero st_size
+ * must cover the advertised plane. */
+static bool validate_dmabuf_fds(const struct wlr_dmabuf_attributes *attribs) {
+	for (int i = 0; i < attribs->n_planes; i++) {
+		struct stat st;
+		if (fstat(attribs->fd[i], &st) != 0) {
+			wlr_log_errno(WLR_DEBUG, "dma-buf fd %d: fstat failed", i);
+			return false;
+		}
+		if (S_ISREG(st.st_mode)) {
+			wlr_log(WLR_ERROR,
+				"dma-buf fd %d is a regular file, rejecting", i);
+			return false;
+		}
+		uint64_t required = (uint64_t)attribs->offset[i] +
+			(uint64_t)attribs->stride[i] * (uint64_t)attribs->height;
+		if (st.st_size > 0 && (uint64_t)st.st_size < required) {
+			wlr_log(WLR_ERROR,
+				"dma-buf fd %d is truncated (%" PRIu64 " < %" PRIu64 ")",
+				i, (uint64_t)st.st_size, required);
+			return false;
+		}
+	}
+	return true;
+}
+
 static bool check_import_dmabuf(struct wlr_linux_dmabuf_v1 *linux_dmabuf,
 		struct wlr_dmabuf_attributes *attribs) {
 	if (linux_dmabuf->main_device_fd < 0) {
@@ -336,6 +370,13 @@ static void params_create_common(struct wl_resource *params_resource,
 				"invalid buffer stride or height for plane %d", i);
 			goto err_out;
 		}
+	}
+
+	if (!validate_dmabuf_fds(&attribs)) {
+		wl_resource_post_error(params_resource,
+			ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_FORMAT,
+			"client passed a non-DMA-BUF or truncated fd");
+		goto err_out;
 	}
 
 	/* Check if dmabuf is usable */
@@ -867,6 +908,9 @@ static void linux_dmabuf_v1_destroy(struct wlr_linux_dmabuf_v1 *linux_dmabuf) {
 
 	wl_list_remove(&linux_dmabuf->display_destroy.link);
 
+	if (linux_dmabuf->dmabuf_sync != NULL) {
+		wlr_dmabuf_sync_v1_destroy(linux_dmabuf->dmabuf_sync);
+	}
 	wl_global_destroy(linux_dmabuf->global);
 	free(linux_dmabuf);
 }
@@ -878,35 +922,46 @@ static void handle_display_destroy(struct wl_listener *listener, void *data) {
 }
 
 static bool set_default_feedback(struct wlr_linux_dmabuf_v1 *linux_dmabuf,
-		const struct wlr_linux_dmabuf_feedback_v1 *feedback) {
+		const struct wlr_linux_dmabuf_feedback_v1 *feedback,
+		bool skip_import_check) {
 	struct wlr_linux_dmabuf_feedback_v1_compiled *compiled = feedback_compile(feedback);
 	if (compiled == NULL) {
 		return false;
 	}
 
-	drmDevice *device = NULL;
-	if (drmGetDeviceFromDevId(feedback->main_device, 0, &device) != 0) {
-		wlr_log_errno(WLR_ERROR, "drmGetDeviceFromDevId failed");
-		goto error_compiled;
-	}
-
 	int main_device_fd = -1;
-	if (device->available_nodes & (1 << DRM_NODE_RENDER)) {
-		const char *name = device->nodes[DRM_NODE_RENDER];
-		main_device_fd = open(name, O_RDWR | O_CLOEXEC);
-		drmFreeDevice(&device);
-		if (main_device_fd < 0) {
-			wlr_log_errno(WLR_ERROR, "Failed to open DRM device %s", name);
+
+	if (skip_import_check) {
+		/* The renderer's GPU has no DRM device (e.g. KGSL), so the feedback
+		 * main_device is only used for modifier/format negotiation and cannot
+		 * be used to validate client dma-bufs. Trying to do so yields false
+		 * negatives that would kill clients. */
+		wlr_log(WLR_DEBUG,
+			"Renderer has no usable DRM device, skipping DMA-BUF import checks");
+	} else {
+		drmDevice *device = NULL;
+		if (drmGetDeviceFromDevId(feedback->main_device, 0, &device) != 0) {
+			wlr_log_errno(WLR_ERROR, "drmGetDeviceFromDevId failed");
 			goto error_compiled;
 		}
-	} else {
-		// Likely a split display/render setup. Unfortunately we have no way to
-		// get back the proper render node used by the renderer under-the-hood.
-		// TODO: drop once mesa!24825 is widespread
-		assert(device->available_nodes & (1 << DRM_NODE_PRIMARY));
-		wlr_log(WLR_DEBUG, "DRM device %s has no render node, "
-			"skipping DMA-BUF import checks", device->nodes[DRM_NODE_PRIMARY]);
-		drmFreeDevice(&device);
+
+		if (device->available_nodes & (1 << DRM_NODE_RENDER)) {
+			const char *name = device->nodes[DRM_NODE_RENDER];
+			main_device_fd = open(name, O_RDWR | O_CLOEXEC);
+			drmFreeDevice(&device);
+			if (main_device_fd < 0) {
+				wlr_log_errno(WLR_ERROR, "Failed to open DRM device %s", name);
+				goto error_compiled;
+			}
+		} else {
+			// Likely a split display/render setup. Unfortunately we have no way to
+			// get back the proper render node used by the renderer under-the-hood.
+			// TODO: drop once mesa!24825 is widespread
+			assert(device->available_nodes & (1 << DRM_NODE_PRIMARY));
+			wlr_log(WLR_DEBUG, "DRM device %s has no render node, "
+				"skipping DMA-BUF import checks", device->nodes[DRM_NODE_PRIMARY]);
+			drmFreeDevice(&device);
+		}
 	}
 
 	size_t tranches_len =
@@ -941,8 +996,9 @@ error_compiled:
 	return false;
 }
 
-struct wlr_linux_dmabuf_v1 *wlr_linux_dmabuf_v1_create(struct wl_display *display,
-		uint32_t version, const struct wlr_linux_dmabuf_feedback_v1 *default_feedback) {
+static struct wlr_linux_dmabuf_v1 *linux_dmabuf_v1_create(struct wl_display *display,
+		uint32_t version, const struct wlr_linux_dmabuf_feedback_v1 *default_feedback,
+		bool skip_import_check) {
 	assert(version <= LINUX_DMABUF_VERSION);
 
 	struct wlr_linux_dmabuf_v1 *linux_dmabuf = calloc(1, sizeof(*linux_dmabuf));
@@ -962,8 +1018,13 @@ struct wlr_linux_dmabuf_v1 *wlr_linux_dmabuf_v1_create(struct wl_display *displa
 		goto error_linux_dmabuf;
 	}
 
-	if (!set_default_feedback(linux_dmabuf, default_feedback)) {
+	if (!set_default_feedback(linux_dmabuf, default_feedback, skip_import_check)) {
 		goto error_global;
+	}
+
+	linux_dmabuf->dmabuf_sync = wlr_dmabuf_sync_v1_create(display);
+	if (linux_dmabuf->dmabuf_sync == NULL) {
+		wlr_log(WLR_ERROR, "failed to create dma-buf sync global");
 	}
 
 	linux_dmabuf->display_destroy.notify = handle_display_destroy;
@@ -980,6 +1041,11 @@ error_linux_dmabuf:
 	return NULL;
 }
 
+struct wlr_linux_dmabuf_v1 *wlr_linux_dmabuf_v1_create(struct wl_display *display,
+		uint32_t version, const struct wlr_linux_dmabuf_feedback_v1 *default_feedback) {
+	return linux_dmabuf_v1_create(display, version, default_feedback, false);
+}
+
 struct wlr_linux_dmabuf_v1 *wlr_linux_dmabuf_v1_create_with_renderer(struct wl_display *display,
 		uint32_t version, struct wlr_renderer *renderer) {
 	const struct wlr_linux_dmabuf_feedback_v1_init_options options = {
@@ -989,8 +1055,12 @@ struct wlr_linux_dmabuf_v1 *wlr_linux_dmabuf_v1_create_with_renderer(struct wl_d
 	if (!wlr_linux_dmabuf_feedback_v1_init_with_options(&feedback, &options)) {
 		return NULL;
 	}
+	/* The Android renderer's GPU (KGSL) has no DRM node: the DRM fd returned
+	 * for feedback negotiation belongs to the display device, so it must not
+	 * be used to validate the GPU's dma-bufs. */
+	bool skip_import_check = wlr_renderer_is_android(renderer);
 	struct wlr_linux_dmabuf_v1 *linux_dmabuf =
-		wlr_linux_dmabuf_v1_create(display, version, &feedback);
+		linux_dmabuf_v1_create(display, version, &feedback, skip_import_check);
 	wlr_linux_dmabuf_feedback_v1_finish(&feedback);
 	return linux_dmabuf;
 }
@@ -1099,32 +1169,37 @@ bool wlr_linux_dmabuf_feedback_v1_init_with_options(struct wlr_linux_dmabuf_feed
 	} else if (options->scanout_primary_output != NULL) {
 		int backend_drm_fd = wlr_backend_get_drm_fd(options->scanout_primary_output->backend);
 		if (backend_drm_fd < 0) {
-			wlr_log(WLR_ERROR, "Failed to get backend DRM FD");
-			goto error;
-		}
-		dev_t backend_dev;
-		if (!devid_from_fd(backend_drm_fd, &backend_dev)) {
-			goto error;
-		}
+			/* Non-DRM backends (e.g. the Android hwcomposer backend) cannot
+			 * provide a scanout tranche. Fall back to renderer-only feedback
+			 * instead of failing entirely, so that zwp_linux_dmabuf_v1 still
+			 * works for GPU-composited clients. */
+			wlr_log(WLR_DEBUG,
+				"Backend has no DRM FD, skipping scanout feedback tranche");
+		} else {
+			dev_t backend_dev;
+			if (!devid_from_fd(backend_drm_fd, &backend_dev)) {
+				goto error;
+			}
 
-		const struct wlr_drm_format_set *scanout_formats =
-			wlr_output_get_primary_formats(options->scanout_primary_output, WLR_BUFFER_CAP_DMABUF);
-		if (scanout_formats == NULL) {
-			wlr_log(WLR_ERROR, "Failed to get output primary DMA-BUF formats");
-			goto error;
-		}
+			const struct wlr_drm_format_set *scanout_formats =
+				wlr_output_get_primary_formats(options->scanout_primary_output, WLR_BUFFER_CAP_DMABUF);
+			if (scanout_formats == NULL) {
+				wlr_log(WLR_ERROR, "Failed to get output primary DMA-BUF formats");
+				goto error;
+			}
 
-		struct wlr_linux_dmabuf_feedback_v1_tranche *tranche =
-			wlr_linux_dmabuf_feedback_add_tranche(feedback);
-		if (tranche == NULL) {
-			goto error;
-		}
+			struct wlr_linux_dmabuf_feedback_v1_tranche *tranche =
+				wlr_linux_dmabuf_feedback_add_tranche(feedback);
+			if (tranche == NULL) {
+				goto error;
+			}
 
-		tranche->target_device = backend_dev;
-		tranche->flags = ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT;
-		if (!wlr_drm_format_set_intersect(&tranche->formats, scanout_formats, renderer_formats)) {
-			wlr_log(WLR_ERROR, "Failed to intersect renderer and scanout formats");
-			goto error;
+			tranche->target_device = backend_dev;
+			tranche->flags = ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT;
+			if (!wlr_drm_format_set_intersect(&tranche->formats, scanout_formats, renderer_formats)) {
+				wlr_log(WLR_ERROR, "Failed to intersect renderer and scanout formats");
+				goto error;
+			}
 		}
 	}
 

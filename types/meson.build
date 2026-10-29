@@ -41,6 +41,7 @@ wlr_files += files(
 	'wlr_damage_ring.c',
 	'wlr_data_control_v1.c',
 	'wlr_drm.c',
+	'wlr_dmabuf_sync_v1.c',
 	'wlr_export_dmabuf_v1.c',
 	'wlr_foreign_toplevel_management_v1.c',
 	'wlr_ext_foreign_toplevel_list_v1.c',

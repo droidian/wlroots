@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <gbm.h>
+#include <sys/stat.h>
+#include <wlr/config.h>
 #include <wlr/render/egl.h>
 #include <wlr/util/log.h>
 #include <wlr/util/region.h>
@@ -13,6 +15,208 @@
 #include "render/egl.h"
 #include "util/env.h"
 #include <system/graphics-base.h>
+
+/* The Android/hybris EGL (vendor Adreno) does not expose
+ * EGL_EXT_image_dma_buf_import on this platform, but it does support
+ * EGL_ANDROID_image_native_buffer.  This bridge is a Droidian extension:
+ * gate it on the build feature, not on header presence, so a regular Linux
+ * machine that happens to have android-headers installed doesn't compile it. */
+#if defined(WLR_HAS_DROIDIAN_EXTENSIONS) && WLR_HAS_DROIDIAN_EXTENSIONS
+#define WLR_HAS_ANDROID_NATIVE_BUFFER_BRIDGE 1
+#endif
+
+#ifdef WLR_HAS_ANDROID_NATIVE_BUFFER_BRIDGE
+#include <android-config.h>
+#include <cutils/native_handle.h>
+#include <system/window.h>
+#include <hardware/gralloc.h>
+#include <hybris/gralloc/gralloc.h>
+
+/* Build against older libhybris headers (before the helper was added) and
+ * resolve the new symbols at runtime.  With an up-to-date libhybris the
+ * declarations below are harmless duplicates. */
+extern int hybris_gralloc_create_dmabuf_handle_ex(int fd, int metadata_fd,
+	uint32_t width, uint32_t height, uint32_t stride_bytes,
+	uint32_t hal_format, uint32_t usage, uint32_t offset,
+	buffer_handle_t *out_handle) __attribute__((weak));
+extern void hybris_gralloc_destroy_dmabuf_handle(buffer_handle_t handle)
+	__attribute__((weak));
+
+static void android_destroy_dmabuf_handle(buffer_handle_t handle) {
+	if (handle == NULL) {
+		return;
+	}
+	if (hybris_gralloc_destroy_dmabuf_handle != NULL) {
+		hybris_gralloc_destroy_dmabuf_handle(handle);
+	} else {
+		native_handle_delete((native_handle_t *)handle);
+	}
+}
+
+#ifndef EGL_NATIVE_BUFFER_ANDROID
+#define EGL_NATIVE_BUFFER_ANDROID 0x3140
+#endif
+#ifndef ANDROID_NATIVE_BUFFER_MAGIC
+#define ANDROID_NATIVE_BUFFER_MAGIC 0x5A485441
+#endif
+
+/* The vendor private_handle_t layout (number of fds/ints, magic and field
+ * indices) is vendor/gralloc-build specific (2 fds and 22/23/24 ints have
+ * been observed on QCOM Android 10/11).  libhybris calibrates it at runtime
+ * by allocating probe buffers, so wlroots only uses the stable helper API. */
+#define ANDROID_BRIDGE_USAGE \
+	(GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_COMPOSER)
+
+struct wlr_egl_android_image {
+	struct wl_list link;
+	EGLImageKHR image;
+	ANativeWindowBuffer *buffer;
+	buffer_handle_t handle;
+};
+
+static void android_native_buffer_inc_ref(struct android_native_base_t *base) {
+	(void)base;
+}
+
+static void android_native_buffer_dec_ref(struct android_native_base_t *base) {
+	(void)base;
+}
+
+static bool dmabuf_format_to_hal_pixel_format(uint32_t format,
+		int *hal_format, uint32_t *bytes_per_pixel) {
+	switch (format) {
+	case DRM_FORMAT_ARGB8888:
+	case DRM_FORMAT_XRGB8888:
+		*hal_format = HAL_PIXEL_FORMAT_BGRA_8888;
+		*bytes_per_pixel = 4;
+		return true;
+	case DRM_FORMAT_ABGR8888:
+	case DRM_FORMAT_XBGR8888:
+		*hal_format = HAL_PIXEL_FORMAT_RGBA_8888;
+		*bytes_per_pixel = 4;
+		return true;
+	default:
+		return false;
+	}
+}
+
+static EGLImageKHR create_image_from_android_native_buffer(struct wlr_egl *egl,
+		const struct wlr_dmabuf_attributes *attributes, bool *external_only) {
+	if (attributes->n_planes != 1) {
+		wlr_log(WLR_ERROR, "Android native-buffer bridge only supports single-plane dma-bufs");
+		return EGL_NO_IMAGE_KHR;
+	}
+	if (attributes->modifier != DRM_FORMAT_MOD_INVALID &&
+			attributes->modifier != DRM_FORMAT_MOD_LINEAR) {
+		wlr_log(WLR_ERROR, "Android native-buffer bridge only supports linear dma-bufs");
+		return EGL_NO_IMAGE_KHR;
+	}
+	if (!egl->procs.eglCreateImageKHR) {
+		wlr_log(WLR_ERROR, "eglCreateImageKHR not available");
+		return EGL_NO_IMAGE_KHR;
+	}
+
+	struct stat st;
+	if (fstat(attributes->fd[0], &st) != 0) {
+		wlr_log_errno(WLR_ERROR, "Android bridge: fstat of dma-buf failed");
+		return EGL_NO_IMAGE_KHR;
+	}
+	if (S_ISREG(st.st_mode)) {
+		wlr_log(WLR_ERROR, "Android bridge: refusing a regular file as dma-buf");
+		return EGL_NO_IMAGE_KHR;
+	}
+	uint64_t required = (uint64_t)attributes->offset[0] +
+		(uint64_t)attributes->stride[0] * (uint64_t)attributes->height;
+	if (st.st_size > 0 && (uint64_t)st.st_size < required) {
+		wlr_log(WLR_ERROR, "Android bridge: dma-buf is truncated");
+		return EGL_NO_IMAGE_KHR;
+	}
+
+	int hal_format;
+	uint32_t bytes_per_pixel;
+	if (!dmabuf_format_to_hal_pixel_format(attributes->format,
+			&hal_format, &bytes_per_pixel)) {
+		wlr_log(WLR_ERROR, "Android native-buffer bridge: unsupported format 0x%08x",
+			attributes->format);
+		return EGL_NO_IMAGE_KHR;
+	}
+
+	if (!egl->android_gralloc_initialized) {
+		/* The vendor EGL needs the gralloc module initialized in-process
+		 * before it will accept a native buffer. */
+		hybris_gralloc_initialize(0);
+		egl->android_gralloc_initialized = true;
+	}
+
+	struct wlr_egl_android_image *ai = calloc(1, sizeof(*ai));
+	if (ai == NULL) {
+		return EGL_NO_IMAGE_KHR;
+	}
+	wl_list_init(&ai->link);
+
+	/* Ask libhybris for a vendor private handle around the dma-buf.  The
+	 * library honours the actual gralloc build's layout and, for this
+	 * EGL-only path, duplicates the buffer fd into the metadata slot (no
+	 * real metadata fd is available/needed for linear buffers). */
+	if (hybris_gralloc_create_dmabuf_handle_ex == NULL) {
+		wlr_log(WLR_ERROR, "libhybris has no dma-buf handle helper; "
+			"falling back to CPU copy");
+		goto error;
+	}
+	int ret = hybris_gralloc_create_dmabuf_handle_ex(attributes->fd[0],
+		-1 /* metadata_fd: EGL-only fabrication */,
+		attributes->width, attributes->height, attributes->stride[0],
+		(uint32_t)hal_format, ANDROID_BRIDGE_USAGE,
+		attributes->offset[0], &ai->handle);
+	if (ret != 0) {
+		wlr_log(WLR_ERROR, "hybris_gralloc_create_dmabuf_handle_ex failed: %d",
+			ret);
+		goto error;
+	}
+
+	ai->buffer = calloc(1, sizeof(*ai->buffer));
+	if (ai->buffer == NULL) {
+		goto error;
+	}
+	ai->buffer->common.magic = ANDROID_NATIVE_BUFFER_MAGIC;
+	ai->buffer->common.version = sizeof(ANativeWindowBuffer);
+	ai->buffer->common.incRef = android_native_buffer_inc_ref;
+	ai->buffer->common.decRef = android_native_buffer_dec_ref;
+	ai->buffer->width = attributes->width;
+	ai->buffer->height = attributes->height;
+	ai->buffer->stride = (int)(attributes->stride[0] / bytes_per_pixel);
+	ai->buffer->format = hal_format;
+	ai->buffer->usage_deprecated = ANDROID_BRIDGE_USAGE;
+	ai->buffer->usage = ANDROID_BRIDGE_USAGE;
+	ai->buffer->layerCount = 1;
+	ai->buffer->handle = ai->handle;
+
+	EGLImageKHR image = egl->procs.eglCreateImageKHR(egl->display,
+		EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
+		(EGLClientBuffer)ai->buffer, NULL);
+	if (image == EGL_NO_IMAGE_KHR) {
+		wlr_log(WLR_ERROR, "eglCreateImageKHR(EGL_NATIVE_BUFFER_ANDROID) failed: 0x%x",
+			eglGetError());
+		goto error;
+	}
+
+	ai->image = image;
+	wl_list_insert(&egl->android_images, &ai->link);
+	wlr_log(WLR_INFO, "Imported dma-buf via EGL_ANDROID_image_native_buffer (zero-copy) "
+		"(format=0x%08x %dx%d stride=%d)", attributes->format,
+		attributes->width, attributes->height, attributes->stride[0]);
+	/* Adreno's vendor EGL only accepts GL_TEXTURE_2D for native-buffer
+	 * images (binding to GL_TEXTURE_EXTERNAL_OES yields GL_INVALID_OPERATION). */
+	*external_only = false;
+	return image;
+
+error:
+	android_destroy_dmabuf_handle(ai->handle);
+	free(ai->buffer);
+	free(ai);
+	return EGL_NO_IMAGE_KHR;
+}
+#endif /* WLR_HAS_ANDROID_NATIVE_BUFFER_BRIDGE */
 
 static bool egl_get_config(EGLDisplay disp, const EGLint *attribs,
 		EGLConfig *out, EGLint visual_id) {
@@ -252,6 +456,9 @@ static struct wlr_egl *egl_create(bool is_android) {
 		return NULL;
 	}
 	egl->config = EGL_NO_CONFIG_KHR;
+#ifdef WLR_HAS_ANDROID_NATIVE_BUFFER_BRIDGE
+	wl_list_init(&egl->android_images);
+#endif
 
 	if (!is_android)
 		load_egl_proc(&egl->procs.eglGetPlatformDisplayEXT,
@@ -342,6 +549,15 @@ static bool egl_init_display(struct wlr_egl *egl, EGLDisplay display, bool is_an
 
 	egl->exts.EXT_image_dma_buf_import =
 		check_egl_ext(display_exts_str, "EGL_EXT_image_dma_buf_import");
+#ifdef WLR_HAS_ANDROID_NATIVE_BUFFER_BRIDGE
+	if (!egl->exts.EXT_image_dma_buf_import &&
+			check_egl_ext(display_exts_str, "EGL_ANDROID_image_native_buffer") &&
+			egl->exts.KHR_image_base) {
+		egl->android_native_buffer_bridge = true;
+		wlr_log(WLR_INFO, "Using EGL_ANDROID_image_native_buffer "
+			"as dma-buf import fallback");
+	}
+#endif
 	if (check_egl_ext(display_exts_str,
 			"EGL_EXT_image_dma_buf_import_modifiers")) {
 		egl->exts.EXT_image_dma_buf_import_modifiers = true;
@@ -721,6 +937,17 @@ void wlr_egl_destroy(struct wlr_egl *egl) {
 	wlr_drm_format_set_finish(&egl->dmabuf_render_formats);
 	wlr_drm_format_set_finish(&egl->dmabuf_texture_formats);
 
+#ifdef WLR_HAS_ANDROID_NATIVE_BUFFER_BRIDGE
+	struct wlr_egl_android_image *ai, *ai_tmp;
+	wl_list_for_each_safe(ai, ai_tmp, &egl->android_images, link) {
+		wl_list_remove(&ai->link);
+		egl->procs.eglDestroyImageKHR(egl->display, ai->image);
+		android_destroy_dmabuf_handle(ai->handle);
+		free(ai->buffer);
+		free(ai);
+	}
+#endif
+
 	eglMakeCurrent(egl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	if (egl->wl_display) {
 		assert(egl->exts.bind_wayland_display_wl);
@@ -771,6 +998,19 @@ bool wlr_egl_destroy_image(struct wlr_egl *egl, EGLImage image) {
 	if (!image) {
 		return true;
 	}
+#ifdef WLR_HAS_ANDROID_NATIVE_BUFFER_BRIDGE
+	struct wlr_egl_android_image *ai, *tmp;
+	wl_list_for_each_safe(ai, tmp, &egl->android_images, link) {
+		if (ai->image == image) {
+			wl_list_remove(&ai->link);
+			EGLBoolean ok = egl->procs.eglDestroyImageKHR(egl->display, image);
+			android_destroy_dmabuf_handle(ai->handle);
+			free(ai->buffer);
+			free(ai);
+			return ok;
+		}
+	}
+#endif
 	return egl->procs.eglDestroyImageKHR(egl->display, image);
 }
 
@@ -938,10 +1178,26 @@ bool wlr_egl_swap_buffers(struct wlr_egl *egl, EGLSurface surface,
 
 EGLImageKHR wlr_egl_create_image_from_dmabuf(struct wlr_egl *egl,
 		struct wlr_dmabuf_attributes *attributes, bool *external_only) {
-	if (!egl->exts.KHR_image_base || !egl->exts.EXT_image_dma_buf_import) {
+	if (!egl->exts.KHR_image_base) {
+		wlr_log(WLR_ERROR, "EGL_KHR_image_base not present");
+		return NULL;
+	}
+
+#ifdef WLR_HAS_ANDROID_NATIVE_BUFFER_BRIDGE
+	if (!egl->exts.EXT_image_dma_buf_import) {
+		if (egl->android_native_buffer_bridge) {
+			return create_image_from_android_native_buffer(egl, attributes,
+				external_only);
+		}
 		wlr_log(WLR_ERROR, "dmabuf import extension not present");
 		return NULL;
 	}
+#else
+	if (!egl->exts.EXT_image_dma_buf_import) {
+		wlr_log(WLR_ERROR, "dmabuf import extension not present");
+		return NULL;
+	}
+#endif
 
 	if (attributes->modifier != DRM_FORMAT_MOD_INVALID &&
 			attributes->modifier != DRM_FORMAT_MOD_LINEAR &&
