@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <drm_fourcc.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #include <wlr/interfaces/wlr_buffer.h>
@@ -103,10 +104,41 @@ static void drm_handle_create_planar_buffer(struct wl_client *client,
 		"Flink handles are not supported, use DMA-BUF instead");
 }
 
+static bool validate_prime_fd(int fd, int32_t width, int32_t height,
+		int32_t offset, int32_t stride) {
+	if (width <= 0 || height <= 0 || stride <= 0 ||
+			offset < 0) {
+		return false;
+	}
+	struct stat st;
+	if (fstat(fd, &st) != 0) {
+		return false;
+	}
+	if (S_ISREG(st.st_mode)) {
+		wlr_log(WLR_ERROR, "wl_drm: refusing a regular file as prime buffer");
+		return false;
+	}
+	uint64_t required = (uint64_t)offset +
+		(uint64_t)stride * (uint64_t)height;
+	if (st.st_size > 0 && (uint64_t)st.st_size < required) {
+		wlr_log(WLR_ERROR, "wl_drm: prime buffer is truncated");
+		return false;
+	}
+	return true;
+}
+
 static void drm_handle_create_prime_buffer(struct wl_client *client,
 		struct wl_resource *resource, uint32_t id, int fd, int32_t width,
 		int32_t height, uint32_t format, int32_t offset0, int32_t stride0,
 		int32_t offset1, int32_t stride1, int32_t offset2, int32_t stride2) {
+	if (!validate_prime_fd(fd, width, height, offset0, stride0)) {
+		close(fd);
+		wl_resource_post_error(resource,
+			WL_DRM_ERROR_INVALID_FORMAT,
+			"invalid or non-DMA-BUF prime buffer");
+		return;
+	}
+
 	struct wlr_dmabuf_attributes dmabuf = {
 		.width = width,
 		.height = height,

@@ -222,8 +222,16 @@ static bool validate_dmabuf_fds(const struct wlr_dmabuf_attributes *attribs) {
 				"dma-buf fd %d is a regular file, rejecting", i);
 			return false;
 		}
+		/* Only plane 0's buffer is guaranteed to span the full height; for
+		 * subsampled/multi-plane buffers the other planes are smaller.  The
+		 * generic one-row check below is handled by params_create_common(). */
 		uint64_t required = (uint64_t)attribs->offset[i] +
-			(uint64_t)attribs->stride[i] * (uint64_t)attribs->height;
+			(uint64_t)attribs->stride[i];
+		if (i == 0) {
+			required = (uint64_t)attribs->offset[i] +
+				(uint64_t)attribs->stride[i] *
+				(uint64_t)attribs->height;
+		}
 		if (st.st_size > 0 && (uint64_t)st.st_size < required) {
 			wlr_log(WLR_ERROR,
 				"dma-buf fd %d is truncated (%" PRIu64 " < %" PRIu64 ")",

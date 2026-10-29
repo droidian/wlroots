@@ -40,6 +40,7 @@ struct dmabuf_sync_surface {
 
 	struct wl_event_source *fence_source;
 	struct wl_event_source *idle_source;
+	struct wl_event_source *timeout_source;
 
 	int fd;
 	uint32_t lock_seq;
@@ -91,6 +92,10 @@ static int handle_fence_event(int fd, uint32_t mask, void *data) {
 		wl_event_source_remove(state->fence_source);
 		state->fence_source = NULL;
 	}
+	if (state->timeout_source != NULL) {
+		wl_event_source_remove(state->timeout_source);
+		state->timeout_source = NULL;
+	}
 	if (state->fd >= 0) {
 		close(state->fd);
 		state->fd = -1;
@@ -114,6 +119,10 @@ static void handle_surface_destroy(struct wl_listener *listener, void *data) {
 	if (state->fence_source != NULL) {
 		wl_event_source_remove(state->fence_source);
 		state->fence_source = NULL;
+	}
+	if (state->timeout_source != NULL) {
+		wl_event_source_remove(state->timeout_source);
+		state->timeout_source = NULL;
 	}
 	if (state->idle_source != NULL) {
 		wl_event_source_remove(state->idle_source);
@@ -165,6 +174,32 @@ static struct dmabuf_sync_surface *surface_state_get_or_create(
 	return state;
 }
 
+static int handle_fence_timeout(void *data) {
+	struct dmabuf_sync_surface *state = data;
+
+	if (state->timeout_source != NULL) {
+		wl_event_source_remove(state->timeout_source);
+		state->timeout_source = NULL;
+	}
+
+	static bool logged;
+	if (!logged) {
+		wlr_log(WLR_ERROR, "dma-buf sync: acquire fence timed out");
+		logged = true;
+	}
+	if (state->fence_source != NULL) {
+		wl_event_source_remove(state->fence_source);
+		state->fence_source = NULL;
+	}
+	if (state->fd >= 0) {
+		close(state->fd);
+		state->fd = -1;
+	}
+	state->fence_ready = true;
+	schedule_unlock(state);
+	return 0;
+}
+
 static void handle_set_acquire_fence(struct wl_client *client,
 		struct wl_resource *resource, struct wl_resource *surface_resource,
 		int32_t fd) {
@@ -188,6 +223,10 @@ static void handle_set_acquire_fence(struct wl_client *client,
 	if (state->fence_source != NULL) {
 		wl_event_source_remove(state->fence_source);
 		state->fence_source = NULL;
+	}
+	if (state->timeout_source != NULL) {
+		wl_event_source_remove(state->timeout_source);
+		state->timeout_source = NULL;
 	}
 	if (state->idle_source != NULL) {
 		wl_event_source_remove(state->idle_source);
@@ -220,6 +259,13 @@ static void handle_set_acquire_fence(struct wl_client *client,
 		wl_display_get_event_loop(state->display);
 	state->fence_source = wl_event_loop_add_fd(loop, fd,
 		WL_EVENT_READABLE, handle_fence_event, state);
+	if (state->fence_source != NULL) {
+		state->timeout_source = wl_event_loop_add_timer(loop,
+			handle_fence_timeout, state);
+		if (state->timeout_source != NULL) {
+			wl_event_source_timer_update(state->timeout_source, 5000);
+		}
+	}
 	if (state->fence_source == NULL) {
 		wlr_log_errno(WLR_ERROR, "dma-buf sync: failed to watch fence fd");
 		close(fd);
